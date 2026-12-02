@@ -6,8 +6,11 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
@@ -21,17 +24,35 @@ public final class ShortcutRestoreService extends Service {
     private static final String RESTORE = "app.tilttorotate.RESTORE_SHORTCUT_SETTINGS";
     private static final int NOTIFICATION = 2;
     private static final long CHECK_MS = 1_000;
+    private static final long IN_TARGET_CHECK_MS = 2_000;
+    private static final long WINDOW_BACKUP_CHECK_MS = 6_000;
+    private static final long WINDOW_SETTLE_MS = 150;
     private static final long OPEN_TIMEOUT_MS = 15_000;
     private static final long EXIT_DELAY_MS = 1_500;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable check = this::checkForeground;
+    private final Runnable windowChanged = this::onWindowChanged;
     private ForegroundActivity foreground;
     private ShortcutSettings settings;
     private PowerManager power;
     private KeyguardManager keyguard;
     private long startedAt;
     private long exitedAt;
+    private boolean observingWindows;
+    private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            handler.removeCallbacks(check);
+            exitedAt = 0;
+            boolean awake = !Intent.ACTION_SCREEN_OFF.equals(intent.getAction()) && settings.target() != null && canCheck();
+            observeWindows(awake);
+            if (awake) {
+                startedAt = SystemClock.uptimeMillis();
+                handler.post(check);
+            }
+        }
+    };
 
     @Override
     public void onCreate() {
@@ -40,6 +61,14 @@ public final class ShortcutRestoreService extends Service {
         settings = new ShortcutSettings(this);
         power = getSystemService(PowerManager.class);
         keyguard = getSystemService(KeyguardManager.class);
+        IntentFilter screenEvents = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        screenEvents.addAction(Intent.ACTION_SCREEN_ON);
+        screenEvents.addAction(Intent.ACTION_USER_PRESENT);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenReceiver, screenEvents, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(screenReceiver, screenEvents);
+        }
     }
 
     @Override
@@ -57,41 +86,84 @@ public final class ShortcutRestoreService extends Service {
         startedAt = SystemClock.uptimeMillis();
         exitedAt = 0;
         handler.removeCallbacks(check);
-        handler.postDelayed(check, CHECK_MS);
+        boolean awake = canCheck();
+        observeWindows(awake);
+        if (awake) {
+            handler.postDelayed(check, CHECK_MS);
+        }
         return START_STICKY;
+    }
+
+    private boolean canCheck() {
+        return power.isInteractive() && !keyguard.isKeyguardLocked();
+    }
+
+    private void observeWindows(boolean observe) {
+        if (observingWindows == observe) {
+            return;
+        }
+        observingWindows = observe;
+        if (observe) {
+            AppWindowService.addListener(windowChanged);
+        } else {
+            AppWindowService.removeListener(windowChanged);
+        }
+    }
+
+    private void onWindowChanged() {
+        if (exitedAt == 0 && settings.targetOpened() && windowMatchesTarget(settings.target())) {
+            return;
+        }
+        handler.removeCallbacks(check);
+        handler.postDelayed(check, WINDOW_SETTLE_MS);
+    }
+
+    private boolean windowMatchesTarget(String target) {
+        ComponentName window = AppWindowService.currentActivity();
+        return window != null && window.getPackageName().equals(target);
     }
 
     private void checkForeground() {
         String target = settings.target();
-        if (target == null || !ForegroundActivity.hasUsageAccess(this)) {
+        if (target == null) {
             restoreAndStop();
             return;
         }
-        if (power.isInteractive() && !keyguard.isKeyguardLocked()) {
-            long now = SystemClock.uptimeMillis();
-            ComponentName activity = foreground.current();
-            if (activity != null && target.equals(activity.getPackageName())) {
-                if (!settings.targetOpened()) {
-                    settings.markTargetOpened();
-                }
-                exitedAt = 0;
-            } else if (settings.targetOpened() && activity != null) {
-                if (exitedAt == 0) {
-                    exitedAt = now;
-                } else if (now - exitedAt >= EXIT_DELAY_MS) {
-                    restoreAndStop();
-                    return;
-                }
-            } else if (!settings.targetOpened() && now - startedAt >= OPEN_TIMEOUT_MS) {
+        if (!canCheck()) {
+            exitedAt = 0;
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        ComponentName activity = foreground.current();
+        if (activity == null && !ForegroundActivity.hasUsageAccess(this)) {
+            restoreAndStop();
+            return;
+        }
+        boolean opened = settings.targetOpened();
+        long delay = CHECK_MS;
+        if (activity != null && target.equals(activity.getPackageName())) {
+            if (!opened) {
+                settings.markTargetOpened();
+            }
+            exitedAt = 0;
+            // Usage Access verifies foreground identity and covers missing window events.
+            delay = windowMatchesTarget(target) ? WINDOW_BACKUP_CHECK_MS : IN_TARGET_CHECK_MS;
+        } else if (opened && activity != null) {
+            if (exitedAt == 0) {
+                exitedAt = now;
+            }
+            delay = EXIT_DELAY_MS - (now - exitedAt);
+            if (delay <= 0) {
                 restoreAndStop();
                 return;
-            } else {
-                exitedAt = 0;
             }
+        } else if (!opened && now - startedAt >= OPEN_TIMEOUT_MS) {
+            restoreAndStop();
+            return;
         } else {
             exitedAt = 0;
         }
-        handler.postDelayed(check, CHECK_MS);
+        handler.postDelayed(check, delay);
     }
 
     private Notification makeNotification() {
@@ -127,6 +199,8 @@ public final class ShortcutRestoreService extends Service {
     @Override
     public void onDestroy() {
         handler.removeCallbacks(check);
+        observeWindows(false);
+        unregisterReceiver(screenReceiver);
         super.onDestroy();
     }
 }

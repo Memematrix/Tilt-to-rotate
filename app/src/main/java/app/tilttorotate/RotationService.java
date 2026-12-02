@@ -59,6 +59,7 @@ public final class RotationService extends Service {
     private static final int STANDARD_SAMPLE_US = 350_000;
     private static final int LOW_POWER_SAMPLE_US = 500_000;
     private static final long VISIBLE_SUGGESTION_CHECK_MS = 250;
+    private static final long DETECTED_SUGGESTION_CHECK_MS = 1_000;
     private static final long ROTATION_ATTEMPT_CHECK_MS = 120;
     private static final long ROTATION_CHECK_MIN_MS = 230;
     private static final long ROTATION_CHECK_MAX_MS = 800;
@@ -77,6 +78,7 @@ public final class RotationService extends Service {
     private RotationPreferences preferences;
     private OrientationEventListener orientation;
     private ComponentName detectedActivity;
+    private boolean observingWindows;
     private final Set<String> reviewedPortraitApps = new HashSet<>();
     private int orientationSampleUs;
     private boolean listening;
@@ -124,14 +126,14 @@ public final class RotationService extends Service {
     private final ContentObserver autoRotateObserver = new ContentObserver(handler) {
         @Override
         public void onChange(boolean selfChange) {
-            refreshMonitoring();
+            refreshWindowSubscription();
         }
     };
 
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            onForegroundChanged();
+            refreshWindowSubscription();
         }
     };
 
@@ -177,7 +179,6 @@ public final class RotationService extends Service {
         rotationJournal = getSharedPreferences("rotation_journal", MODE_PRIVATE);
         preferences = new RotationPreferences(this);
         preferences.values.registerOnSharedPreferenceChangeListener(preferencesChanged);
-        AppWindowService.addListener(foregroundChanged);
         restoreUnconfirmedRotation();
         configureOrientationListener();
 
@@ -210,7 +211,7 @@ public final class RotationService extends Service {
             return START_NOT_STICKY;
         }
         setRunning(true);
-        onForegroundChanged();
+        refreshWindowSubscription();
         return START_STICKY;
     }
 
@@ -221,7 +222,7 @@ public final class RotationService extends Service {
 
     @Override
     public void onDestroy() {
-        AppWindowService.removeListener(foregroundChanged);
+        observeWindows(false);
         preferences.values.unregisterOnSharedPreferenceChangeListener(preferencesChanged);
         stopMonitoring();
         getContentResolver().unregisterContentObserver(autoRotateObserver);
@@ -273,11 +274,28 @@ public final class RotationService extends Service {
         };
     }
 
+    private void refreshWindowSubscription() {
+        observeWindows(running && power.isInteractive() && !keyguard.isKeyguardLocked() && !isAutoRotateEnabled(this));
+        onForegroundChanged();
+    }
+
+    private void observeWindows(boolean observe) {
+        if (observingWindows == observe) {
+            return;
+        }
+        observingWindows = observe;
+        if (observe) {
+            AppWindowService.addListener(foregroundChanged);
+        } else {
+            AppWindowService.removeListener(foregroundChanged);
+        }
+    }
+
     private void onForegroundChanged() {
         if (!running) {
             return;
         }
-        if (AppWindowService.isConnected() && power.isInteractive() && !keyguard.isKeyguardLocked()) {
+        if (observingWindows && AppWindowService.isConnected() && power.isInteractive() && !keyguard.isKeyguardLocked()) {
             detectedActivity = AppWindowService.currentActivity();
             if (detectedActivity == null) {
                 detectedActivity = foreground.current();
@@ -290,6 +308,10 @@ public final class RotationService extends Service {
             detectedActivity = null;
         }
         refreshMonitoring();
+        if (suggestion != null && rotationAttempt == null) {
+            handler.removeCallbacks(checkSuggestion);
+            scheduleSuggestionCheck();
+        }
         refreshSuggestion();
     }
 
@@ -486,7 +508,7 @@ public final class RotationService extends Service {
                 glyph.startAnimation();
             }
             handler.postDelayed(expireSuggestion, preferences.durationMillis());
-            handler.postDelayed(checkSuggestion, VISIBLE_SUGGESTION_CHECK_MS);
+            scheduleSuggestionCheck();
         } catch (WindowManager.BadTokenException | WindowManager.InvalidDisplayException | SecurityException denied) {
             if (!Settings.canDrawOverlays(this)) {
                 stopSelf();
@@ -610,10 +632,20 @@ public final class RotationService extends Service {
         } else {
             checkRotationAttempt(activity);
         }
-        if (suggestion != null) {
-            long interval = rotationAttempt == null ? VISIBLE_SUGGESTION_CHECK_MS : ROTATION_ATTEMPT_CHECK_MS;
-            handler.postDelayed(checkSuggestion, interval);
+        scheduleSuggestionCheck();
+    }
+
+    private void scheduleSuggestionCheck() {
+        if (suggestion == null) {
+            return;
         }
+        long interval = ROTATION_ATTEMPT_CHECK_MS;
+        if (rotationAttempt == null) {
+            // App-switch events already dismiss the overlay. Keep a slower check for missed events.
+            interval = suggestionActivity.equals(AppWindowService.currentActivity())
+                    ? DETECTED_SUGGESTION_CHECK_MS : VISIBLE_SUGGESTION_CHECK_MS;
+        }
+        handler.postDelayed(checkSuggestion, interval);
     }
 
     @SuppressLint("ApplySharedPref") // Confirming rotation must also clear the recovery record on disk.

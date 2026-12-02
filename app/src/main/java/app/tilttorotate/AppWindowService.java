@@ -8,6 +8,7 @@ import android.os.Looper;
 import android.view.accessibility.AccessibilityEvent;
 
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
 
 public final class AppWindowService extends AccessibilityService {
@@ -17,7 +18,12 @@ public final class AppWindowService extends AccessibilityService {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ForegroundActivity foreground;
-    private final Runnable reconcile = () -> publish(foreground.current());
+    private final Runnable reconcile = () -> {
+        ComponentName activity = foreground.current();
+        if (!Objects.equals(currentActivity, activity)) {
+            publish(activity);
+        }
+    };
 
     static boolean isConnected() {
         return connectedService != null;
