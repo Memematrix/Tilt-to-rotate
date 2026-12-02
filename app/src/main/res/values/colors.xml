@@ -1,0 +1,9 @@
+<resources>
+    <color name="screen_background">#F5F7FB</color>
+    <color name="primary_text">#19233B</color>
+    <color name="secondary_text">#4E5870</color>
+    <color name="accent">#284BB5</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="panel">#E5EBFA</color>
+    <color name="launcher_background">#284BB5</color>
+</resources>
